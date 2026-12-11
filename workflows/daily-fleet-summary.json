@@ -1,0 +1,79 @@
+{
+  "id": "FleetDailySummary01",
+  "name": "Daily fleet summary → commander",
+  "active": false,
+  "settings": { "executionOrder": "v1" },
+  "nodes": [
+    {
+      "id": "s1", "name": "Every day 07:00", "type": "n8n-nodes-base.scheduleTrigger", "typeVersion": 1.2,
+      "position": [0, 0],
+      "parameters": { "rule": { "interval": [ { "field": "cronExpression", "expression": "0 7 * * *" } ] } }
+    },
+    {
+      "id": "s0", "name": "Send it now (demo)", "type": "n8n-nodes-base.formTrigger", "typeVersion": 2.2,
+      "position": [0, 200], "webhookId": "fleet-daily-summary-now",
+      "parameters": {
+        "formTitle": "Send today's fleet summary now",
+        "formDescription": "Normally this runs by itself every morning at 07:00.",
+        "formFields": { "values": [ { "fieldLabel": "Note for the commander (optional)" } ] },
+        "responseMode": "lastNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "s2", "name": "Sky Sync: dashboard", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [240, 100],
+      "parameters": {
+        "url": "={{ $env.SKYSYNC_URL + '/api/dashboard' }}",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [ { "name": "Authorization", "value": "={{ 'Bearer ' + $env.SKYSYNC_COMMANDER_TOKEN }}" } ] },
+        "options": {}
+      }
+    },
+    {
+      "id": "s3", "name": "Facts in code", "type": "n8n-nodes-base.code", "typeVersion": 2,
+      "position": [460, 100],
+      "parameters": { "jsCode": "// The numbers are computed here, in code; the AI only words them.\nconst d = $input.first().json;\nconst rows = d.aircraft.map(a => `${a.aircraft_id}: ${a.ops_status}, health ${a.health.score}/100 (${a.health.risk})` + (a.health.reasons && a.health.reasons.length ? ' - ' + a.health.reasons.join('; ') : ''));\nconst ready = d.aircraft.filter(a => a.ops_status === 'AVAILABLE').length;\nreturn [{ json: { total: d.total, ready, ready_pct: Math.round(100 * ready / d.total), rows, insight: d.insight } }];" }
+    },
+    {
+      "id": "s4", "name": "AI: write the briefing", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [680, 100],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_URL + '/api/chat' }}",
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL, stream: false, options: { temperature: 0.2 },\n  messages: [\n    { role: 'system', content: 'You write a short morning briefing for a helicopter fleet commander. Use ONLY the facts given, copy every number exactly, no invented details. Format: one headline line with the readiness, then up to 4 short bullet lines with the aircraft that need attention and why, then one line: the main action for today. Plain text, max 90 words.' },\n    { role: 'user', content: 'Fleet: ' + $json.total + ' aircraft, ' + $json.ready + ' ready (' + $json.ready_pct + '%).\\n' + $json.rows.join('\\n') + '\\nPredictive insight: ' + JSON.stringify($json.insight) }\n  ] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "s5", "name": "Telegram: commander", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2,
+      "position": [900, 100], "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_COMMANDER_CHAT_ID, text: '☀️ Fleet briefing · ' + $now.toFormat('dd LLL yyyy') + '\\n\\n' + $json.message.content }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "s6", "name": "Show the briefing", "type": "n8n-nodes-base.form", "typeVersion": 1,
+      "position": [1120, 100],
+      "parameters": {
+        "operation": "completion",
+        "completionTitle": "Briefing sent to the commander",
+        "completionMessage": "={{ $('AI: write the briefing').first().json.message.content }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every day 07:00": { "main": [[ { "node": "Sky Sync: dashboard", "type": "main", "index": 0 } ]] },
+    "Send it now (demo)": { "main": [[ { "node": "Sky Sync: dashboard", "type": "main", "index": 0 } ]] },
+    "Sky Sync: dashboard": { "main": [[ { "node": "Facts in code", "type": "main", "index": 0 } ]] },
+    "Facts in code": { "main": [[ { "node": "AI: write the briefing", "type": "main", "index": 0 } ]] },
+    "AI: write the briefing": { "main": [[ { "node": "Telegram: commander", "type": "main", "index": 0 } ]] },
+    "Telegram: commander": { "main": [[ { "node": "Show the briefing", "type": "main", "index": 0 } ]] }
+  }
+}

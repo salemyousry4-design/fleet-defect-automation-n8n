@@ -1,0 +1,649 @@
+{
+  "id": "FleetDefectReport01",
+  "name": "Defect report → AI → Sky Sync work order",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "a1",
+      "name": "Technician form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "fleet-defect-form",
+      "parameters": {
+        "formTitle": "Report an aircraft defect",
+        "formDescription": "Describe the problem in your own words. AI reads it, and a work order opens in Sky Sync.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Your name",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Defect report",
+              "fieldType": "textarea",
+              "requiredField": true,
+              "placeholder": "e.g. After landing SK-103 the TGB chip light came on, pilot felt pedal vibration"
+            }
+          ]
+        },
+        "responseMode": "onReceived",
+        "options": {
+          "respondWithOptions": {
+            "values": {
+              "formSubmittedText": "Report received. AI is reading it now; the work order will appear in Sky Sync and on Telegram."
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "a2",
+      "name": "Every 15 s",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        240
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "seconds",
+              "secondsInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a3",
+      "name": "Telegram: new messages",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        240,
+        240
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "url": "={{ 'https://api.telegram.org/bot' + $env.TELEGRAM_BOT_TOKEN + '/getUpdates' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "offset",
+              "value": "={{ ($getWorkflowStaticData('global').telegramOffset || 0) }}"
+            },
+            {
+              "name": "timeout",
+              "value": "0"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a4",
+      "name": "Normalize Telegram",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        240
+      ],
+      "parameters": {
+        "jsCode": "// Telegram is polled (no public URL needed). Remember the last update so each message is read once.\nconst data = $getWorkflowStaticData('global');\nconst updates = ($input.first().json.result || []);\nconst out = [];\nfor (const u of updates) {\n  data.telegramOffset = u.update_id + 1;\n  const m = u.message;\n  if (!m || !m.text || m.text.startsWith('/')) continue;\n  out.push({ json: { source: 'telegram', reporter: [m.from.first_name, m.from.last_name].filter(Boolean).join(' '), chat_id: m.chat.id, text: m.text } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "a5",
+      "name": "Normalize form",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const f = $input.first().json;\nreturn [{ json: { source: 'form', reporter: f['Your name'], chat_id: null, text: f['Defect report'] } }];"
+      }
+    },
+    {
+      "id": "b1",
+      "name": "Sky Sync: fleet list",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        940,
+        120
+      ],
+      "parameters": {
+        "url": "={{ $env.SKYSYNC_URL + '/api/fleet' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.SKYSYNC_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b2",
+      "name": "AI: extract JSON",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1160,
+        120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_URL + '/api/chat' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: $env.OLLAMA_MODEL,\n  stream: false,\n  options: { temperature: 0 },\n  format: { type: 'object', required: ['aircraft_id','defect','system','urgency','work_order_type','title','confidence'], properties: {\n    aircraft_id: { type: 'string' }, defect: { type: 'string' }, system: { type: 'string' },\n    urgency: { type: 'string', enum: ['LOW','MEDIUM','HIGH'] },\n    work_order_type: { type: 'string', enum: ['INSPECTION','REPAIR','PART_REPLACEMENT','ROUTINE'] },\n    title: { type: 'string' }, confidence: { type: 'number' } } },\n  messages: [\n    { role: 'system', content: 'You turn an aircraft maintenance defect report into JSON. Fleet tail numbers: ' + $('Sky Sync: fleet list').first().json.aircraft.map(a => a.aircraft_id).join(', ') + '. aircraft_id must be one of them exactly, or \"UNKNOWN\" if the report does not say which. urgency: HIGH = chip light, fire, smoke, fuel or oil leak, vibration in controls, anything that can affect flight safety; MEDIUM = needs repair before the next flight but is not dangerous; LOW = cosmetic or can wait. work_order_type: INSPECTION when the cause must be found first, REPAIR when the fix is clear, PART_REPLACEMENT when a part must be changed, ROUTINE for scheduled checks. title: max 6 words. confidence: 0 to 1, how sure you are about aircraft_id and urgency. Use only what the report says.' },\n    { role: 'user', content: $('Merge sources').first().json.text }\n  ]\n}) }}",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "b0",
+      "name": "Merge sources",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        720,
+        120
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "b3",
+      "name": "Validate in code",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1380,
+        120
+      ],
+      "parameters": {
+        "jsCode": "// Never trust the model blindly: check its JSON against the real fleet before anything is written.\nconst report = $('Merge sources').first().json;\nconst fleet = $('Sky Sync: fleet list').first().json.aircraft.map(a => a.aircraft_id);\nlet ai = {};\ntry { ai = JSON.parse($input.first().json.message.content); } catch (e) { ai = {}; }\nconst problems = [];\nconst tail = String(ai.aircraft_id || '').toUpperCase().trim();\nif (!fleet.includes(tail)) problems.push(`tail number \"${tail || 'missing'}\" is not in the fleet`);\nif (!['LOW','MEDIUM','HIGH'].includes(ai.urgency)) problems.push('urgency is not LOW / MEDIUM / HIGH');\nif (!['INSPECTION','REPAIR','PART_REPLACEMENT','ROUTINE'].includes(ai.work_order_type)) problems.push('unknown work order type');\nconst confidence = Number(ai.confidence ?? 0);\nif (confidence < 0.7) problems.push(`AI confidence is low (${confidence})`);\nreturn [{ json: { ...report, aircraft_id: tail, defect: ai.defect || report.text, system: ai.system || '', urgency: ai.urgency || 'HIGH',\n  work_order_type: ai.work_order_type || 'INSPECTION', title: (ai.title || 'Defect report').slice(0, 60), confidence,\n  problems, needs_review: problems.length > 0, fleet } }];"
+      }
+    },
+    {
+      "id": "c1",
+      "name": "Needs a human?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1600,
+        120
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1a",
+              "leftValue": "={{ $json.needs_review }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c2",
+      "name": "Telegram: ask chief engineer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1820,
+        -20
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHIEF_CHAT_ID, text: '🛠️ Defect report needs your review\\n\\nFrom: ' + $json.reporter + '\\nReport: ' + $json.text + '\\n\\nAI read: ' + $json.aircraft_id + ' · ' + $json.urgency + ' · ' + $json.title + '\\nWhy you: ' + $json.problems.join('; ') + '\\n\\nConfirm or correct it here:\\n' + $execution.resumeFormUrl }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "c3",
+      "name": "Wait for chief engineer",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2040,
+        -20
+      ],
+      "webhookId": "fleet-defect-review",
+      "parameters": {
+        "resume": "form",
+        "formTitle": "Review an AI-read defect report",
+        "formDescription": "={{ 'Report: ' + $('Validate in code').first().json.text + '\\n\\nAI read: ' + $('Validate in code').first().json.aircraft_id + ' · ' + $('Validate in code').first().json.urgency + '\\nProblems: ' + $('Validate in code').first().json.problems.join('; ') }}",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Decision",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Open the work order"
+                  },
+                  {
+                    "option": "Reject the report"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Correct tail number (leave empty to keep)"
+            },
+            {
+              "fieldLabel": "Correct urgency",
+              "fieldType": "dropdown",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "keep"
+                  },
+                  {
+                    "option": "LOW"
+                  },
+                  {
+                    "option": "MEDIUM"
+                  },
+                  {
+                    "option": "HIGH"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c4",
+      "name": "Apply the review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2260,
+        -20
+      ],
+      "parameters": {
+        "jsCode": "const r = $('Validate in code').first().json;\nconst f = $input.first().json;\nconst tail = String(f['Correct tail number (leave empty to keep)'] || r.aircraft_id).toUpperCase().trim();\nconst urgency = (f['Correct urgency'] && f['Correct urgency'] !== 'keep') ? f['Correct urgency'] : r.urgency;\nconst approved = f['Decision'] === 'Open the work order' && r.fleet.includes(tail);\nreturn [{ json: { ...r, aircraft_id: tail, urgency, approved, reviewed_by_human: true } }];"
+      }
+    },
+    {
+      "id": "c5",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2480,
+        -20
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c5a",
+              "leftValue": "={{ $json.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d1",
+      "name": "Sky Sync: open work order",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2920,
+        240
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SKYSYNC_URL + '/api/fleet/' + $json.aircraft_id + '/work-orders' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.SKYSYNC_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: $json.work_order_type, title: '[' + $json.urgency + '] ' + $json.title, description: $json.defect + ' | reported by ' + $json.reporter + ' via ' + $json.source + ($json.reviewed_by_human ? ' | confirmed by the chief engineer' : ' | read by AI') + ' | original: ' + $json.text }) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "d2",
+      "name": "Sky Sync: get work order no.",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3140,
+        240
+      ],
+      "parameters": {
+        "url": "={{ $env.SKYSYNC_URL + '/api/fleet/' + $('Work order data').first().json.aircraft_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + $env.SKYSYNC_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d0",
+      "name": "Work order data",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2700,
+        240
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "d3",
+      "name": "Telegram: confirm",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3360,
+        240
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => { const w = $('Work order data').first().json; const wo = $json.work_orders[0]; return JSON.stringify({ chat_id: w.chat_id || $env.TELEGRAM_CHIEF_CHAT_ID, text: (w.urgency === 'HIGH' ? '🔴' : w.urgency === 'MEDIUM' ? '🟠' : '🟢') + ' Work order #' + wo.work_order_id + ' opened in Sky Sync\\n' + w.aircraft_id + ' · ' + w.urgency + ' · ' + wo.title + '\\nAircraft status now: ' + $json.ops_status + '\\nThe workshop has been notified.' }); })() }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "e1",
+      "name": "Telegram: rejected",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2700,
+        -140
+      ],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $json.chat_id || $env.TELEGRAM_CHIEF_CHAT_ID, text: '⚪ Report not turned into a work order (chief engineer decision): ' + $json.text }) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Technician form": {
+      "main": [
+        [
+          {
+            "node": "Normalize form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 15 s": {
+      "main": [
+        [
+          {
+            "node": "Telegram: new messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram: new messages": {
+      "main": [
+        [
+          {
+            "node": "Normalize Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Telegram": {
+      "main": [
+        [
+          {
+            "node": "Merge sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize form": {
+      "main": [
+        [
+          {
+            "node": "Merge sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge sources": {
+      "main": [
+        [
+          {
+            "node": "Sky Sync: fleet list",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sky Sync: fleet list": {
+      "main": [
+        [
+          {
+            "node": "AI: extract JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: extract JSON": {
+      "main": [
+        [
+          {
+            "node": "Validate in code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate in code": {
+      "main": [
+        [
+          {
+            "node": "Needs a human?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs a human?": {
+      "main": [
+        [
+          {
+            "node": "Telegram: ask chief engineer",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Work order data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram: ask chief engineer": {
+      "main": [
+        [
+          {
+            "node": "Wait for chief engineer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait for chief engineer": {
+      "main": [
+        [
+          {
+            "node": "Apply the review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply the review": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Work order data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Telegram: rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Work order data": {
+      "main": [
+        [
+          {
+            "node": "Sky Sync: open work order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sky Sync: open work order": {
+      "main": [
+        [
+          {
+            "node": "Sky Sync: get work order no.",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sky Sync: get work order no.": {
+      "main": [
+        [
+          {
+            "node": "Telegram: confirm",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
